@@ -1,0 +1,148 @@
+Add MOONLIGHT_SDR_TAG: configurable color tagging of SDR frames (Vulkan renderer)
+
+Target: moonlight-qt v6.2.0, file app/streaming/video/ffmpeg-renderers/plvk.cpp
+
+The stream carries no gamut information: SDR video is always signalled as Rec.709.
+When the host display is calibrated to a wider space (Display P3, DCI-P3, Adobe RGB,
+...), color-managed applications on the host emit values in that space. A
+color-managed Wayland compositor (for example GNOME with the sdr-native color mode)
+then treats the stream as sRGB and desaturates it.
+
+This patch lets the user declare how SDR frames are described to libplacebo, and
+therefore to the swapchain and the compositor, through the environment variable
+MOONLIGHT_SDR_TAG. Choose the value that matches the profile of the host display:
+
+  srgb    BT.709/sRGB primaries, D65 white, sRGB curve
+  p3      Display P3: P3 primaries, D65 white, sRGB curve
+  p3-g22  P3 primaries, D65 white, gamma 2.2
+  p3-g26  P3 primaries, D65 white, gamma 2.6
+  dcip3   DCI-P3: P3 primaries, DCI white (~6300K), gamma 2.6
+  adobe   Adobe RGB (1998): D65 white, gamma 2.2
+
+Unset or "off" keeps the existing behaviour. Only the RGB primaries and transfer
+description of SDR frames changes; HDR frames, the YUV->RGB matrix and the color
+range are not touched. An unknown value is ignored with a warning in the log.
+
+A one-time log line, "Render color tags: ...", reports the primaries and transfer of
+the source frames and of the swapchain, so it is possible to check whether the
+requested tag actually reached the compositor. Whether a given color space is
+accepted depends on the Vulkan driver and the compositor; if it is not, libplacebo
+converts to the closest supported one itself.
+
+Usage (the SDR path uses the Vulkan renderer only when requested):
+
+  PREFER_VULKAN=1 MOONLIGHT_SDR_TAG=p3 moonlight
+
+Apply from the repository root:
+
+  git apply sdr-color-tag.patch
+
+diff --git a/app/streaming/video/ffmpeg-renderers/plvk.cpp b/app/streaming/video/ffmpeg-renderers/plvk.cpp
+index 3a7b2a1..ea9221b 100644
+--- a/app/streaming/video/ffmpeg-renderers/plvk.cpp
++++ b/app/streaming/video/ffmpeg-renderers/plvk.cpp
+@@ -678,6 +678,64 @@ bool PlVkRenderer::prepareDecoderContext(AVCodecContext *context, AVDictionary *
+     return true;
+ }
+ 
++// Optional override of how SDR frames are described to libplacebo (and therefore to
++// the swapchain / Wayland compositor). Selected with MOONLIGHT_SDR_TAG=<name>.
++//
++// The stream itself only carries Rec.709; it has no gamut information. If the host
++// display is calibrated to a wider space, color-managed apps there emit values in
++// that space. Declaring the matching primaries/transfer here lets a color-managed
++// compositor (e.g. GNOME with sdr-native) convert them correctly instead of
++// treating them as sRGB. Choose the name that matches the host display profile.
++//
++//   srgb    BT.709/sRGB primaries, D65, sRGB curve (explicit; for comparison)
++//   p3      Display P3: P3 primaries, D65, sRGB curve
++//   p3-g22  P3 primaries, D65, pure gamma 2.2
++//   p3-g26  P3 primaries, D65, pure gamma 2.6
++//   dcip3   DCI-P3: P3 primaries, DCI white (~6300K), pure gamma 2.6
++//   adobe   Adobe RGB (1998): D65, pure gamma 2.2
++//
++// Unset (or "off") leaves frames as the decoder tagged them. HDR frames and the
++// YUV->RGB matrix and range are never changed.
++struct SdrTagOverride {
++    const char* name;
++    pl_color_primaries primaries;
++    pl_color_transfer transfer;
++};
++
++static const SdrTagOverride* getSdrTagOverride()
++{
++    static const SdrTagOverride kTags[] = {
++        { "srgb",   PL_COLOR_PRIM_BT_709,     PL_COLOR_TRC_SRGB },
++        { "p3",     PL_COLOR_PRIM_DISPLAY_P3, PL_COLOR_TRC_SRGB },
++        { "p3-g22", PL_COLOR_PRIM_DISPLAY_P3, PL_COLOR_TRC_GAMMA22 },
++        { "p3-g26", PL_COLOR_PRIM_DISPLAY_P3, PL_COLOR_TRC_GAMMA26 },
++        { "dcip3",  PL_COLOR_PRIM_DCI_P3,     PL_COLOR_TRC_GAMMA26 },
++        { "adobe",  PL_COLOR_PRIM_ADOBE,      PL_COLOR_TRC_GAMMA22 },
++    };
++
++    static const SdrTagOverride* selected = []() -> const SdrTagOverride* {
++        const QByteArray value = qgetenv("MOONLIGHT_SDR_TAG").trimmed().toLower();
++        if (value.isEmpty() || value == "off") {
++            return nullptr;
++        }
++        for (const SdrTagOverride& tag : kTags) {
++            if (value == tag.name) {
++                SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
++                            "SDR frames will be tagged as '%s' (MOONLIGHT_SDR_TAG)",
++                            tag.name);
++                return &tag;
++            }
++        }
++        SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
++                    "Ignoring unknown MOONLIGHT_SDR_TAG '%s' "
++                    "(valid: srgb, p3, p3-g22, p3-g26, dcip3, adobe, off)",
++                    value.constData());
++        return nullptr;
++    }();
++
++    return selected;
++}
++
+ bool PlVkRenderer::mapAvFrameToPlacebo(const AVFrame *frame, pl_frame* mappedFrame)
+ {
+ #ifdef Q_OS_DARWIN
+@@ -715,6 +773,15 @@ bool PlVkRenderer::mapAvFrameToPlacebo(const AVFrame *frame, pl_frame* mappedFra
+     // As a workaround, set full range manually in the mapped frame ourselves.
+     mappedFrame->repr.levels = PL_COLOR_LEVELS_FULL;
+ 
++    // Optional SDR primaries/transfer override (see getSdrTagOverride()). HDR frames
++    // are left untouched.
++    if (const SdrTagOverride* tag = getSdrTagOverride()) {
++        if (!pl_color_transfer_is_hdr(mappedFrame->color.transfer)) {
++            mappedFrame->color.primaries = tag->primaries;
++            mappedFrame->color.transfer = tag->transfer;
++        }
++    }
++
+     return true;
+ }
+ 
+@@ -999,6 +1066,23 @@ void PlVkRenderer::renderFrame(AVFrame *frame)
+ 
+     pl_frame_from_swapchain(&targetFrame, &m_SwapchainFrame);
+ 
++    // One-time diagnostic: what the frames are described as and what the swapchain
++    // (and therefore the compositor) was actually told. If the swapchain values
++    // differ from the source values, libplacebo converts instead of the compositor.
++    {
++        static bool loggedColorTags = false;
++        if (!loggedColorTags) {
++            loggedColorTags = true;
++            const SdrTagOverride* tag = getSdrTagOverride();
++            SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
++                        "Render color tags: source primaries=%d transfer=%d levels=%d; "
++                        "swapchain primaries=%d transfer=%d (SDR tag override: %s)",
++                        int(mappedFrame.color.primaries), int(mappedFrame.color.transfer),
++                        int(mappedFrame.repr.levels), int(targetFrame.color.primaries),
++                        int(targetFrame.color.transfer), tag ? tag->name : "off");
++        }
++    }
++
+     // We perform minimal processing under the overlay lock to avoid blocking threads updating the overlay
+     SDL_AtomicLock(&m_OverlayLock);
+     for (int i = 0; i < Overlay::OverlayMax; i++) {
