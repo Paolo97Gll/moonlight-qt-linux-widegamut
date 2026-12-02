@@ -74,14 +74,14 @@ This app has been tested only with a Windows host.
 ### Host (Windows, Sunshine-based server)
 
 1. Stream with HDR off. With HDR on the host switches the virtual display to HDR, the stream stops being SDR, and the tag is not applied.
-2. Assign the ICC profile of your working space (Display P3, DCI-P3, Adobe RGB...) to the display that is streamed, for example a virtual display, in Windows color management. Color-managed applications then emit values in that space.
+2. Assign the ICC profile of your working space (Display P3, DCI-P3, Adobe RGB...) to the display that is streamed, for example a virtual display, in Windows color management. Color-managed applications then emit values in that space. You can find the standard ICC profiles in [`icc-profiles`](icc-profiles).
 3. Note the primaries, white point and curve of that profile: they decide which `MOONLIGHT_SDR_TAG` value to use.
 
 ### Client (Linux, GNOME)
 
 1. Set the monitor to the preset that matches your working space. With `sdr-native`, GNOME reads the native primaries from the monitor EDID, so a preset that differs from them can still shift colors.
 2. Enable the wide-gamut color mode (`sdr-native`, GNOME 50 or later) with `gdctl`; run `gdctl set --help` for the exact syntax and `gdctl show` to check the result.
-3. Remove any ICC profile assigned to the monitor in the GNOME color settings, so the content is not converted twice.
+3. Assign the monitor color profile in the GNOME color settings, or use one of the included ones.
 4. In Moonlight, keep HDR off and use a codec your client decodes comfortably (HEVC is fine). Launch with `PREFER_VULKAN=1` and the `MOONLIGHT_SDR_TAG` value that matches the host profile (see "Install and use").
 5. Check the log for `Render color tags: ...`. If the swapchain primaries match the source primaries, the compositor received the tag.
 
@@ -91,7 +91,6 @@ Calibration of the monitor itself is out of scope: verify the final result with 
 
 - The patch only describes the content; the host display profile and the tag you choose must match.
 - Color-managed host applications emit values in the profile space. Unmanaged ones emit sRGB values and will look more saturated on a wide-gamut display.
-- Chroma subsampling (4:2:0) and 8-bit video still apply to HEVC streams.
 
 ## License
 
